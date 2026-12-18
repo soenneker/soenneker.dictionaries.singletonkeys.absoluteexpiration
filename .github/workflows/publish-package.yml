@@ -1,0 +1,88 @@
+name: publish-package
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'test/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE: 'true'
+  PipelineEnvironment: true
+  NUGET_XMLDOC_MODE: skip
+
+jobs:
+  publish-package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setting up build version
+        shell: bash
+        run: |
+          echo "BUILD_VERSION=11.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+
+      - name: Get release notes from latest commit
+        uses: soenneker/release-notes-from-commits@v2
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 11.0.100
+
+      - name: Restore tests
+        run: dotnet restore test/Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration.Tests/Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration.Tests.csproj --verbosity minimal
+
+      - name: Build tests
+        run: dotnet build test/Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration.Tests/Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration.Tests.csproj --configuration Release --no-restore --verbosity minimal
+
+      - name: Test
+        run: dotnet test --project test/Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration.Tests/Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration.Tests.csproj --configuration Release --no-build --no-restore --verbosity normal
+
+      - name: Pack
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          dotnet pack src/Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration/Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration.csproj \
+            --configuration Release \
+            --no-build \
+            --no-restore \
+            --output ./artifacts
+
+      - name: Publish to NuGet
+        uses: soenneker/nuget-resilient-publish@v6
+        with:
+          api-key: ${{ secrets.nuget__token }}
+          packages: 'artifacts/*.nupkg'
+
+      - name: Publish to GitHub Packages
+        shell: bash
+        run: |
+          dotnet nuget push ./artifacts/*.nupkg \
+            --source "https://nuget.pkg.github.com/soenneker/index.json" \
+            --api-key "${{ secrets.GH__TOKEN }}" \
+            --skip-duplicate
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GH__TOKEN }}
+        shell: bash
+        run: |
+          gh release create "v$BUILD_VERSION" \
+            --title "v$BUILD_VERSION" \
+            --notes "$PACKAGE_RELEASE_NOTES"

@@ -1,0 +1,15 @@
+<Solution>
+  <Folder Name="/.github/">
+    <File Path=".github/renovate.json" />
+  </Folder>
+  <Folder Name="/.github/workflows/">
+    <File Path=".github/workflows/build-and-test.yml" />
+    <File Path=".github/workflows/codeql.yml" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration/Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration.csproj" />
+  </Folder>
+  <Folder Name="/test/">
+    <Project Path="test/Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration.Tests/Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration.Tests.csproj" />
+  </Folder>
+</Solution>
