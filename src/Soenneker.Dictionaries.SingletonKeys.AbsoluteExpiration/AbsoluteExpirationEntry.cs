@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Threading.Tasks;
 
 namespace Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration;
@@ -8,6 +7,13 @@ internal sealed class AbsoluteExpirationEntry<TKey, TValue>(TKey key, DateTimeOf
 {
     internal TKey Key { get; } = key;
     internal DateTimeOffset Started { get; } = started;
-    internal TaskCompletionSource<TValue> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal LinkedListNode<AbsoluteExpirationEntry<TKey, TValue>>? Node { get; set; }
+
+    // Value is written once, before the release write to Ready. Readers never follow the links.
+    internal TValue Value = default!;
+    internal volatile bool Ready;
+
+    // The dictionary's mutation lock protects the remaining fields.
+    internal TaskCompletionSource<TValue>? Waiters;
+    internal AbsoluteExpirationEntry<TKey, TValue>? Previous;
+    internal AbsoluteExpirationEntry<TKey, TValue>? Next;
 }

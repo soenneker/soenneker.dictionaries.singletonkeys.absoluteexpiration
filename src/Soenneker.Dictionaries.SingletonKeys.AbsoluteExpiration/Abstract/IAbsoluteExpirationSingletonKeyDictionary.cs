@@ -7,14 +7,15 @@ namespace Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration.Abstract;
 
 /// <summary>
 /// Shares one initialization per key. Reads never extend the fixed lifetime.
-/// Expiration is checked on access. Values are caller-owned and are never disposed by this dictionary.
+/// Reads check expiration immediately. A background sweep reclaims idle expired entries.
+/// Values are caller-owned and are never disposed by this dictionary.
 /// </summary>
-public interface IAbsoluteExpirationSingletonKeyDictionary<TKey, TValue> where TKey : notnull
+public interface IAbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IDisposable where TKey : notnull
 {
     /// <summary>Maximum age measured from the start of initialization.</summary>
     TimeSpan AbsoluteExpiration { get; }
 
-    /// <summary>Maximum number of completed values retained. Pending factories do not count against this limit.</summary>
+    /// <summary>Maximum number of completed values retained. The oldest completed value is evicted first. Pending factories do not count against this limit.</summary>
     int Capacity { get; }
 
     /// <summary>
@@ -31,6 +32,9 @@ public interface IAbsoluteExpirationSingletonKeyDictionary<TKey, TValue> where T
 
     /// <summary>Invalidates a key. An existing factory can finish for its callers but cannot restore the removed entry.</summary>
     bool RemoveSync(TKey key);
+
+    /// <summary>Number of retained completed entries, including any awaiting expiration cleanup.</summary>
+    int Count { get; }
 
     /// <summary>Invalidates every key, including pending initializations.</summary>
     void ClearSync();
