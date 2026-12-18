@@ -1,12 +1,11 @@
-using System;
 using System.Threading.Tasks;
 
 namespace Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration;
 
-internal sealed class AbsoluteExpirationEntry<TKey, TValue>(TKey key, DateTimeOffset started)
+internal sealed class AbsoluteExpirationEntry<TKey, TValue>(TKey key, long startedTicks)
 {
     internal TKey Key { get; } = key;
-    internal DateTimeOffset Started { get; } = started;
+    internal long StartedTicks { get; } = startedTicks;
 
     // Value is written once, before the release write to Ready. Readers never follow the links.
     internal TValue Value = default!;

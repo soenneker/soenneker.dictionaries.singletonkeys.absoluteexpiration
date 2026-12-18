@@ -249,4 +249,54 @@ public sealed class AbsoluteExpirationSingletonKeyDictionaryTests
         await Assert.That(cache.TryGet(7, out _)).IsFalse();
         await Assert.That(cache.TryGet(8, out _)).IsTrue();
     }
+
+    [Test]
+    public async Task RemovingAnotherPendingKeyPreservesTheCurrentFactory()
+    {
+        var release = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cache = new AbsoluteExpirationSingletonKeyDictionary<int, int>(Lifetime, _ => new ValueTask<int>(release.Task));
+        var first = cache.Get(1);
+        var second = cache.Get(2);
+
+        cache.RemoveSync(1);
+        release.SetResult(42);
+        await first;
+        await second;
+
+        await Assert.That(cache.TryGet(1, out _)).IsFalse();
+        await Assert.That(cache.TryGet(2, out int value)).IsTrue();
+        await Assert.That(value).IsEqualTo(42);
+        await Assert.That(cache.Count).IsEqualTo(1);
+    }
+
+    [Test]
+    public async Task SynchronousFactoryCannotRestoreItsOwnRemovedEntry()
+    {
+        AbsoluteExpirationSingletonKeyDictionary<string, int>? cache = null;
+        using var owner = cache = new AbsoluteExpirationSingletonKeyDictionary<string, int>(Lifetime, key =>
+        {
+            cache!.RemoveSync(key);
+            return 42;
+        });
+
+        await Assert.That(owner.GetSync("removed")).IsEqualTo(42);
+        await Assert.That(owner.Count).IsEqualTo(0);
+        await Assert.That(owner.TryGet("removed", out _)).IsFalse();
+    }
+
+    [Test]
+    public async Task SubsecondExpirationWorksIndependentlyOfTheSweep()
+    {
+        var clock = new FakeTimeProvider();
+        int calls = 0;
+        using var cache = new AbsoluteExpirationSingletonKeyDictionary<int, int>(TimeSpan.FromTicks(2), _ => ++calls,
+            capacity: 1, timeProvider: clock);
+        await Assert.That(cache.GetSync(1)).IsEqualTo(1);
+        clock.Advance(TimeSpan.FromTicks(1));
+        await Assert.That(await cache.Get(1)).IsEqualTo(1);
+        clock.Advance(TimeSpan.FromTicks(1));
+        await Assert.That(cache.TryGet(1, out _)).IsFalse();
+        await Assert.That(cache.GetSync(1)).IsEqualTo(2);
+        await Assert.That(cache.Count).IsEqualTo(1);
+    }
 }

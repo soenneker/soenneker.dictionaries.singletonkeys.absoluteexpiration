@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration.Abstract;
@@ -13,15 +14,16 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
 {
     private readonly Lock _gate = new();
     private readonly ConcurrentDictionary<TKey, AbsoluteExpirationEntry<TKey, TValue>> _entries;
-    private readonly Func<TKey, ValueTask<TValue>> _factory;
+    private readonly Func<TKey, TValue>? _syncFactory;
+    private readonly Func<TKey, ValueTask<TValue>>? _asyncFactory;
     private readonly TimeProvider _clock;
-    private readonly bool _synchronous;
     private readonly TimeSpan _sweepInterval;
     private AbsoluteExpirationEntry<TKey, TValue>? _first;
     private AbsoluteExpirationEntry<TKey, TValue>? _last;
     private ITimer? _timer;
     private bool _disposed;
     private int _count;
+    private long _invalidationVersion;
 
     public int Count => Volatile.Read(ref _count);
     public TimeSpan AbsoluteExpiration { get; }
@@ -29,23 +31,32 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
 
     public AbsoluteExpirationSingletonKeyDictionary(TimeSpan absoluteExpiration, Func<TKey, TValue> factory,
         int capacity = 1024, TimeProvider? timeProvider = null, IEqualityComparer<TKey>? comparer = null)
-        : this(absoluteExpiration, key => ValueTask.FromResult(factory(key)), capacity, timeProvider, comparer)
+        : this(absoluteExpiration, capacity, timeProvider, comparer)
     {
         ArgumentNullException.ThrowIfNull(factory);
-        _synchronous = true;
+        _syncFactory = factory;
     }
 
     public AbsoluteExpirationSingletonKeyDictionary(TimeSpan absoluteExpiration, Func<TKey, ValueTask<TValue>> factory,
         int capacity = 1024, TimeProvider? timeProvider = null, IEqualityComparer<TKey>? comparer = null)
+        : this(absoluteExpiration, capacity, timeProvider, comparer)
+    {
+        ArgumentNullException.ThrowIfNull(factory);
+        _asyncFactory = factory;
+    }
+
+    private AbsoluteExpirationSingletonKeyDictionary(TimeSpan absoluteExpiration, int capacity,
+        TimeProvider? timeProvider, IEqualityComparer<TKey>? comparer)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(absoluteExpiration, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
-        ArgumentNullException.ThrowIfNull(factory);
         AbsoluteExpiration = absoluteExpiration;
         Capacity = capacity;
-        _factory = factory;
         _clock = timeProvider ?? TimeProvider.System;
-        _entries = new ConcurrentDictionary<TKey, AbsoluteExpirationEntry<TKey, TValue>>(comparer);
+
+        // Writers already hold _gate. Allow some headroom for pending entries.
+        _entries = new ConcurrentDictionary<TKey, AbsoluteExpirationEntry<TKey, TValue>>(
+            concurrencyLevel: 1, capacity: Math.Min(capacity, 128) * 2 + 1, comparer: comparer);
         _sweepInterval = TimeSpan.FromTicks(Math.Clamp(absoluteExpiration.Ticks, TimeSpan.TicksPerSecond, TimeSpan.TicksPerDay));
     }
 
@@ -57,16 +68,20 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
 
     public TValue GetSync(TKey key, CancellationToken cancellationToken = default)
     {
-        if (!_synchronous)
+        if (_syncFactory == null)
             throw new InvalidOperationException("Use Get with an asynchronous factory.");
 
         cancellationToken.ThrowIfCancellationRequested();
         return TryGet(key, out TValue? value) ? value : GetSlow(key, cancellationToken).GetAwaiter().GetResult();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private long UtcTicks() => _clock == TimeProvider.System ? DateTime.UtcNow.Ticks : _clock.GetUtcNow().UtcTicks;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryGet(TKey key, [MaybeNullWhen(false)] out TValue value)
     {
-        if (_entries.TryGetValue(key, out var entry) && entry.Ready && _clock.GetUtcNow() - entry.Started < AbsoluteExpiration)
+        if (_entries.TryGetValue(key, out var entry) && entry.Ready && UtcTicks() - entry.StartedTicks < AbsoluteExpiration.Ticks)
         {
             value = entry.Value;
             return true;
@@ -79,16 +94,17 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
     private ValueTask<TValue> GetSlow(TKey key, CancellationToken cancellationToken)
     {
         AbsoluteExpirationEntry<TKey, TValue> entry;
+        long version;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            DateTimeOffset now = _clock.GetUtcNow();
+            long now = UtcTicks();
             if (_entries.TryGetValue(key, out var existing))
             {
                 if (!existing.Ready)
                     return new ValueTask<TValue>(GetWaiters(existing).Task.WaitAsync(cancellationToken));
 
-                if (now - existing.Started < AbsoluteExpiration)
+                if (now - existing.StartedTicks < AbsoluteExpiration.Ticks)
                     return ValueTask.FromResult(existing.Value);
 
                 Unlink(existing);
@@ -96,24 +112,27 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
 
             entry = new AbsoluteExpirationEntry<TKey, TValue>(key, now);
             _entries[key] = entry;
+            version = _invalidationVersion;
         }
 
         // Invoke user code outside the lock. Even asynchronous factories can complete inline.
         try
         {
-            ValueTask<TValue> initialization = _factory(key);
+            ValueTask<TValue> initialization = _syncFactory != null
+                ? ValueTask.FromResult(_syncFactory(key))
+                : _asyncFactory!(key);
             if (!initialization.IsCompletedSuccessfully)
             {
                 Task<TValue> pending;
                 lock (_gate)
                     pending = GetWaiters(entry).Task;
 
-                _ = FinishAsync(entry, initialization);
+                _ = FinishAsync(entry, initialization, version);
                 return new ValueTask<TValue>(pending.WaitAsync(cancellationToken));
             }
 
             TValue value = initialization.Result;
-            Complete(entry, value);
+            Complete(entry, value, version);
             return ValueTask.FromResult(value);
         }
         catch (Exception ex)
@@ -128,12 +147,12 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
     private static TaskCompletionSource<TValue> GetWaiters(AbsoluteExpirationEntry<TKey, TValue> entry)
         => entry.Waiters ??= new TaskCompletionSource<TValue>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    private async Task FinishAsync(AbsoluteExpirationEntry<TKey, TValue> entry, ValueTask<TValue> initialization)
+    private async Task FinishAsync(AbsoluteExpirationEntry<TKey, TValue> entry, ValueTask<TValue> initialization, long version)
     {
         try
         {
             TValue value = await initialization.NoSync();
-            Complete(entry, value);
+            Complete(entry, value, version);
         }
         catch (Exception ex)
         {
@@ -141,15 +160,16 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
         }
     }
 
-    private void Complete(AbsoluteExpirationEntry<TKey, TValue> entry, TValue value)
+    private void Complete(AbsoluteExpirationEntry<TKey, TValue> entry, TValue value, long version)
     {
         TaskCompletionSource<TValue>? waiters;
         lock (_gate)
         {
-            // Removal or clear may have installed a new generation while the factory ran.
-            if (_entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry))
+            // Pending entries can only be detached by RemoveSync or ClearSync.
+            // Recheck identity only if an invalidation raced this factory.
+            if (version == _invalidationVersion || (_entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry)))
             {
-                if (_clock.GetUtcNow() - entry.Started >= AbsoluteExpiration)
+                if (UtcTicks() - entry.StartedTicks >= AbsoluteExpiration.Ticks)
                     _entries.TryRemove(entry.Key, out _);
                 else
                 {
@@ -232,12 +252,12 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
             if (_timer == null)
                 return;
 
-            DateTimeOffset now = _clock.GetUtcNow();
+            long now = UtcTicks();
             // Async factories can finish out of order, so scan beyond the first live entry.
             for (var entry = _first; entry != null;)
             {
                 var next = entry.Next;
-                if (now - entry.Started >= AbsoluteExpiration)
+                if (now - entry.StartedTicks >= AbsoluteExpiration.Ticks)
                     Evict(entry);
                 entry = next;
             }
@@ -264,6 +284,8 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
 
             if (entry.Ready)
                 Unlink(entry);
+            else
+                _invalidationVersion++;
 
             return true;
         }
@@ -272,20 +294,27 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
     public void ClearSync()
     {
         lock (_gate)
-        {
-            _entries.Clear();
-            _first = _last = null;
-            _count = 0;
-            StopSweep();
-        }
+            ClearCore();
+    }
+
+    private void ClearCore()
+    {
+        _invalidationVersion++;
+        _entries.Clear();
+        _first = _last = null;
+        _count = 0;
+        StopSweep();
     }
 
     public void Dispose()
     {
         lock (_gate)
         {
+            if (_disposed)
+                return;
+
             _disposed = true;
-            ClearSync();
+            ClearCore();
         }
     }
 }
