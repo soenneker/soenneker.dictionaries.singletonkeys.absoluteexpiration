@@ -13,7 +13,8 @@ namespace Soenneker.Dictionaries.SingletonKeys.AbsoluteExpiration;
 public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAbsoluteExpirationSingletonKeyDictionary<TKey, TValue> where TKey : notnull
 {
     private readonly Lock _gate = new();
-    private readonly ConcurrentDictionary<TKey, AbsoluteExpirationEntry<TKey, TValue>> _entries;
+    private readonly IEqualityComparer<TKey>? _comparer;
+    private volatile ConcurrentDictionary<TKey, AbsoluteExpirationEntry<TKey, TValue>>? _entries;
     private readonly Func<TKey, TValue>? _syncFactory;
     private readonly Func<TKey, ValueTask<TValue>>? _asyncFactory;
     private readonly TimeProvider _clock;
@@ -54,9 +55,7 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
         Capacity = capacity;
         _clock = timeProvider ?? TimeProvider.System;
 
-        // Writers already hold _gate. Allow some headroom for pending entries.
-        _entries = new ConcurrentDictionary<TKey, AbsoluteExpirationEntry<TKey, TValue>>(
-            concurrencyLevel: 1, capacity: Math.Min(capacity, 128) * 2 + 1, comparer: comparer);
+        _comparer = comparer;
         _sweepInterval = TimeSpan.FromTicks(Math.Clamp(absoluteExpiration.Ticks, TimeSpan.TicksPerSecond, TimeSpan.TicksPerDay));
     }
 
@@ -81,7 +80,8 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryGet(TKey key, [MaybeNullWhen(false)] out TValue value)
     {
-        if (_entries.TryGetValue(key, out var entry) && entry.Ready && UtcTicks() - entry.StartedTicks < AbsoluteExpiration.Ticks)
+        ArgumentNullException.ThrowIfNull(key);
+        if (_entries is { } entries && entries.TryGetValue(key, out var entry) && entry.Ready && UtcTicks() - entry.StartedTicks < AbsoluteExpiration.Ticks)
         {
             value = entry.Value;
             return true;
@@ -99,7 +99,10 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             long now = UtcTicks();
-            if (_entries.TryGetValue(key, out var existing))
+            // Writers already hold _gate. Reserve headroom for pending entries on the first miss.
+            var entries = _entries ??= new ConcurrentDictionary<TKey, AbsoluteExpirationEntry<TKey, TValue>>(
+                concurrencyLevel: 1, capacity: Math.Min(Capacity, 128) * 2 + 1, comparer: _comparer);
+            if (entries.TryGetValue(key, out var existing))
             {
                 if (!existing.Ready)
                     return new ValueTask<TValue>(GetWaiters(existing).Task.WaitAsync(cancellationToken));
@@ -111,7 +114,7 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
             }
 
             entry = new AbsoluteExpirationEntry<TKey, TValue>(key, now);
-            _entries[key] = entry;
+            entries[key] = entry;
             version = _invalidationVersion;
         }
 
@@ -167,10 +170,11 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
         {
             // Pending entries can only be detached by RemoveSync or ClearSync.
             // Recheck identity only if an invalidation raced this factory.
-            if (version == _invalidationVersion || (_entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry)))
+            if (_entries is { } entries && (version == _invalidationVersion ||
+                (entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry))))
             {
                 if (UtcTicks() - entry.StartedTicks >= AbsoluteExpiration.Ticks)
-                    _entries.TryRemove(entry.Key, out _);
+                    entries.TryRemove(entry.Key, out _);
                 else
                 {
                     _timer ??= StartSweep();
@@ -200,8 +204,8 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
     {
         lock (_gate)
         {
-            if (_entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry))
-                _entries.TryRemove(entry.Key, out _);
+            if (_entries is { } entries && entries.TryGetValue(entry.Key, out var current) && ReferenceEquals(current, entry))
+                entries.TryRemove(entry.Key, out _);
         }
 
         if (error is OperationCanceledException canceled)
@@ -213,7 +217,7 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
     // All changes to membership and completion order are serialized. Values stay immutable for racing readers.
     private void Evict(AbsoluteExpirationEntry<TKey, TValue> entry)
     {
-        _entries.TryRemove(entry.Key, out _);
+        _entries!.TryRemove(entry.Key, out _);
         Unlink(entry);
     }
 
@@ -277,9 +281,10 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
 
     public bool RemoveSync(TKey key)
     {
+        ArgumentNullException.ThrowIfNull(key);
         lock (_gate)
         {
-            if (!_entries.TryRemove(key, out var entry))
+            if (_entries is not { } entries || !entries.TryRemove(key, out var entry))
                 return false;
 
             if (entry.Ready)
@@ -300,7 +305,17 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
     private void ClearCore()
     {
         _invalidationVersion++;
-        _entries.Clear();
+        if (_entries is { } entries)
+        {
+            // A single completed entry can be removed atomically without replacing all buckets.
+            // Clear must not invoke caller-defined hashing or leave a pending factory behind.
+            if (_count == 1 && _comparer is null &&
+                (typeof(TKey) == typeof(string) || typeof(TKey) == typeof(int) || typeof(TKey) == typeof(long) || typeof(TKey) == typeof(Guid)) &&
+                entries.Count == 1)
+                entries.TryRemove(_first!.Key, out _);
+            else
+                entries.Clear();
+        }
         _first = _last = null;
         _count = 0;
         StopSweep();
@@ -314,6 +329,8 @@ public sealed class AbsoluteExpirationSingletonKeyDictionary<TKey, TValue> : IAb
                 return;
 
             _disposed = true;
+            // Clearing a populated ConcurrentDictionary allocates fresh buckets that disposal never uses.
+            _entries = null;
             ClearCore();
         }
     }

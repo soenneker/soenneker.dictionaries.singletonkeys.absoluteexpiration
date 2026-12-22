@@ -11,6 +11,43 @@ public sealed class AbsoluteExpirationSingletonKeyDictionaryTests
     private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
 
     [Test]
+    public async Task ClearingOneReadyEntryAlsoInvalidatesPendingWork()
+    {
+        var release = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cache = new AbsoluteExpirationSingletonKeyDictionary<int, int>(Lifetime,
+            key => key == 1 ? ValueTask.FromResult(1) : new ValueTask<int>(release.Task));
+        await cache.Get(1);
+        ValueTask<int> pending = cache.Get(2);
+        cache.ClearSync();
+        release.SetResult(2);
+
+        await Assert.That(await pending).IsEqualTo(2);
+        await Assert.That(cache.TryGet(2, out _)).IsFalse();
+        await Assert.That(cache.Count).IsEqualTo(0);
+        await cache.Get(1);
+        cache.ClearSync();
+        await Assert.That(cache.TryGet(1, out _)).IsFalse();
+    }
+
+    [Test]
+    public async Task EmptyOperationsAndDisposalPreserveKeyValidation()
+    {
+        var cache = new AbsoluteExpirationSingletonKeyDictionary<string, int>(Lifetime, static key => key.Length,
+            comparer: StringComparer.OrdinalIgnoreCase);
+        cache.ClearSync();
+        await Assert.That(cache.TryGet("missing", out _)).IsFalse();
+        await Assert.That(cache.RemoveSync("missing")).IsFalse();
+        await Assert.That(() => cache.TryGet(null!, out _)).Throws<ArgumentNullException>();
+        await Assert.That(() => cache.RemoveSync(null!)).Throws<ArgumentNullException>();
+        await Assert.That(cache.GetSync("abc")).IsEqualTo(3);
+        await Assert.That(cache.TryGet("ABC", out _)).IsTrue();
+        cache.Dispose();
+        await Assert.That(cache.TryGet("abc", out _)).IsFalse();
+        await Assert.That(cache.RemoveSync("abc")).IsFalse();
+        await Assert.That(cache.Count).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task ReadsNeverExtendTheDeadline()
     {
         var clock = new FakeTimeProvider();
